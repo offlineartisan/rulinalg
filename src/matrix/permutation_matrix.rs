@@ -280,17 +280,58 @@ impl<T> PermutationMatrix<T> {
     ///   the size of the permutation matrix.
     pub fn permute_cols_in_place<M>(mut self, matrix: &mut M) where M: BaseMatrixMut<T> {
         validate_permutation_right_mul_dimensions(matrix, &self);
-        // Note: it _may_ be possible to increase cache efficiency
-        // of this routine by swapping elements in each row individually
-        // (since matrices are row major), but this would mean augmenting
-        // permute_by_swap in such a way that the original permutation can
-        // be recovered, which includes a little bit of additional work.
-        // Moreover, it would mean having to work with signed indices
-        // instead of unsigned (although temporarily casting would be sufficient),
-        // which may or may not complicate matters.
-        // For now, it was deemed significantly simpler and probably good enough
-        // to just swap whole columns instead.
-        permute_by_swap(&mut self.perm, |i, j| matrix.swap_cols(i, j));
+        let rows = matrix.rows();
+        let cols = matrix.cols();
+        if rows == 0 || cols <= 1 {
+            return;
+        }
+        if rows == 1 {
+            let slice = matrix.row_mut(0).raw_slice_mut();
+            permute_by_swap(&mut self.perm, |i, j| slice.swap(i, j));
+            return;
+        }
+        // Record the cycle-decomposition swaps once, then replay them on each
+        // contiguous row slice so column permutation stays cache-local.
+        // Avoid heap allocation for small column counts.
+        const STACK_SWAP_CAP: usize = 64;
+        if cols <= STACK_SWAP_CAP {
+            let mut swaps = [(0usize, 0usize); STACK_SWAP_CAP];
+            let mut len = 0usize;
+            permute_by_swap(&mut self.perm, |i, j| {
+                assert!(i < cols && j < cols, "Permutation index out of bounds.");
+                swaps[len] = (i, j);
+                len += 1;
+            });
+            if len == 0 {
+                return;
+            }
+            let swaps = &swaps[..len];
+            for mut row in matrix.row_iter_mut() {
+                let ptr = row.raw_slice_mut().as_mut_ptr();
+                for &(i, j) in swaps {
+                    unsafe {
+                        std::ptr::swap(ptr.offset(i as isize), ptr.offset(j as isize));
+                    }
+                }
+            }
+        } else {
+            let mut swaps = Vec::with_capacity(cols);
+            permute_by_swap(&mut self.perm, |i, j| {
+                assert!(i < cols && j < cols, "Permutation index out of bounds.");
+                swaps.push((i, j));
+            });
+            if swaps.is_empty() {
+                return;
+            }
+            for mut row in matrix.row_iter_mut() {
+                let ptr = row.raw_slice_mut().as_mut_ptr();
+                for &(i, j) in &swaps {
+                    unsafe {
+                        std::ptr::swap(ptr.offset(i as isize), ptr.offset(j as isize));
+                    }
+                }
+            }
+        }
     }
 
     /// Permutes the elements of the given vector in-place.
@@ -346,13 +387,19 @@ impl<T: Clone> PermutationMatrix<T> {
                 "Source and target matrix must have equal dimensions.");
         validate_permutation_right_mul_dimensions(source_matrix, self);
 
-        // Permute columns in one row at a time for (presumably) better cache performance
-        for (row_index, source_row) in source_matrix.row_iter()
-                                                           .map(|r| r.raw_slice())
-                                                           .enumerate() {
-            let target_row = target_matrix.row_mut(row_index).raw_slice_mut();
-            for (source_element, target_col) in source_row.iter().zip(self.perm.iter().cloned()) {
-                target_row[target_col] = source_element.clone();
+        let cols = target_matrix.cols();
+        assert!(self.perm.iter().all(|&c| c < cols),
+                "Permutation index out of bounds.");
+
+        // Permute columns one row at a time with bounds checks hoisted out of the inner loop
+        for (source_row, mut target_row) in source_matrix.row_iter()
+                                                         .zip(target_matrix.row_iter_mut()) {
+            let source_slice = source_row.raw_slice();
+            let target_slice = target_row.raw_slice_mut();
+            for (source_element, &target_col) in source_slice.iter().zip(self.perm.iter()) {
+                unsafe {
+                    *target_slice.get_unchecked_mut(target_col) = source_element.clone();
+                }
             }
         }
     }
